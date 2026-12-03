@@ -401,7 +401,7 @@
             <div>
               <h2 class="text-xl font-bold text-slate-900">1. Cấu Hình Gemini API Key (Tự Động Nhận Diện Model)</h2>
               <p class="text-sm text-slate-600 mt-1">
-                Lấy API Key miễn phí tại <a href="https://aistudio.google.com/apikey" target="_blank" class="text-blue-600 underline font-semibold">Google AI Studio</a>. Khi bấm <strong>Kiểm Tra & Lưu API Key</strong>, hệ thống sẽ tự động dò danh sách các mô hình Gemini khả dụng cho khóa của thầy/cô để tránh lỗi sai tên phiên bản.
+                Hỗ trợ cả <strong>API Key Google AI Studio</strong> (<code class="bg-slate-100 px-1 rounded">AIza...</code>) và <strong>API Key Vertex AI Express Mode</strong> (<code class="bg-slate-100 px-1 rounded">AQ....</code>). Khi bấm <strong>Kiểm Tra & Lưu API Key</strong>, hệ thống sẽ tự động nhận diện loại khóa và chọn cổng kết nối phù hợp.
               </p>
             </div>
           </div>
@@ -410,7 +410,7 @@
             <div class="sm:col-span-2">
               <label class="block text-xs font-bold uppercase text-slate-500 mb-1">Gemini API Key</label>
               <div class="relative">
-                <input type="password" id="gemini-api-key-input" placeholder="Dán mã AIzaSy... vào đây" class="w-full px-4 py-2.5 pr-10 rounded-xl border border-slate-300 text-sm font-mono focus:ring-2 focus:ring-indigo-500 outline-none" />
+                <input type="password" id="gemini-api-key-input" placeholder="Dán mã AIzaSy... hoặc AQ.Ab8R... vào đây" class="w-full px-4 py-2.5 pr-10 rounded-xl border border-slate-300 text-sm font-mono focus:ring-2 focus:ring-indigo-500 outline-none" />
                 <button type="button" onclick="toggleApiKeyVisibility()" class="absolute right-3 top-2.5 text-slate-400 hover:text-slate-700 cursor-pointer" title="Hiện/Ẩn API Key">
                   <i id="eye-icon" class="fa-regular fa-eye"></i>
                 </button>
@@ -443,7 +443,7 @@
           <div class="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 space-y-1">
             <div class="font-bold"><i class="fa-solid fa-lightbulb"></i> Lưu ý nếu báo lỗi API Key:</div>
             <ul class="list-disc pl-5 space-y-0.5">
-              <li>Đảm bảo sao chép trọn vẹn chuỗi bắt đầu bằng <code class="bg-amber-100 px-1 rounded">AIza...</code>, không dính dấu cách thừa.</li>
+              <li>Hỗ trợ cả 2 định dạng khóa: <code class="bg-amber-100 px-1 rounded">AIza...</code> (Google AI Studio) và <code class="bg-amber-100 px-1 rounded">AQ....</code> (Vertex AI Express Mode).</li>
               <li>Nếu dùng khóa từ Google Cloud Console, cần bật <strong>Generative Language API</strong>. Khuyên dùng khóa tạo trực tiếp tại <a href="https://aistudio.google.com/apikey" target="_blank" class="underline font-bold">aistudio.google.com/apikey</a>.</li>
               <li>Không mở file trực tiếp theo kiểu <code class="bg-amber-100 px-1 rounded">file:///...</code> nếu trình duyệt chặn CORS; hãy chạy trên <strong>GitHub Pages</strong> hoặc <strong>Live Server (http://localhost)</strong>.</li>
             </ul>
@@ -638,7 +638,39 @@ function doGet(e) {
       return raw.replace(/[\s"'`]+/g, '').trim();
     }
 
+    function isVertexExpressKey(cleanKey) {
+      return /^AQ\./i.test(cleanKey);
+    }
+
+    function buildGeminiGenerateUrl(cleanKey, modelName) {
+      if (isVertexExpressKey(cleanKey)) {
+        // Endpoint chuẩn cho Vertex AI Express Mode API key (bắt đầu bằng AQ.)
+        return `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+      }
+      // Endpoint chuẩn cho Google AI Studio API key (bắt đầu bằng AIza...)
+      return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+    }
+
+    async function callGeminiGenerateContent(cleanKey, modelName, payload) {
+      const url = buildGeminiGenerateUrl(cleanKey, modelName);
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error?.message || `Lỗi HTTP ${res.status}`;
+        throw new Error(msg);
+      }
+      return data;
+    }
+
     async function discoverAvailableModels(cleanKey) {
+      if (isVertexExpressKey(cleanKey)) {
+        // Vertex AI Express Mode dùng trực tiếp danh sách publishers/google/models
+        return ['gemini-2.5-flash', 'gemini-2.0-flash-001', 'gemini-2.0-flash', 'gemini-2.5-pro'];
+      }
       const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`;
       const res = await fetch(url, { method: 'GET' });
       const data = await res.json();
@@ -682,7 +714,7 @@ function doGet(e) {
       const btn = document.getElementById('btn-verify-gemini');
 
       if (!cleanKey) {
-        alert('Vui lòng dán mã Gemini API Key (bắt đầu bằng AIza...) vào ô nhập trước!');
+        alert('Vui lòng dán mã Gemini API Key (AIza... hoặc AQ....) vào ô nhập trước!');
         return;
       }
 
@@ -692,48 +724,61 @@ function doGet(e) {
       diagBox.classList.add('hidden');
 
       try {
-        // Bước 1: Gọi endpoint ListModels để kiểm tra trực tiếp khóa và lấy danh sách model hợp lệ
         const availableModels = await discoverAvailableModels(cleanKey);
         if (availableModels.length === 0) {
-          throw new Error('API Key hợp lệ nhưng không có model nào hỗ trợ generateContent.');
+          throw new Error('API Key hợp lệ nhưng không tìm thấy model hỗ trợ generateContent.');
         }
 
-        // Bước 2: Cập nhật dropdown model với danh sách thực tế của tài khoản
         const selectEl = document.getElementById('gemini-model-select');
-        const chosenModel = pickBestModel(availableModels, selectedPref);
+        let chosenModel = pickBestModel(availableModels, selectedPref);
+
+        // Thử gọi thực tế; nếu Vertex Express key cần fallback sang model khác thì tự động thử tiếp
+        let verified = false;
+        let lastErr = null;
+        const candidatesToTry = selectedPref !== 'AUTO'
+          ? [selectedPref, ...availableModels.filter(m => m !== selectedPref)]
+          : availableModels;
+
+        for (const candidate of candidatesToTry) {
+          try {
+            await callGeminiGenerateContent(cleanKey, candidate, {
+              contents: [{ role: 'user', parts: [{ text: 'Trả lời 1 từ: OK' }] }]
+            });
+            chosenModel = candidate;
+            verified = true;
+            break;
+          } catch (e) {
+            lastErr = e;
+            // Nếu lỗi rõ ràng là API key không hợp lệ hoặc bị chặn quyền thì dừng ngay
+            if (/API key not valid|API_KEY_INVALID|PERMISSION_DENIED|blocked/i.test(e.message)) {
+              throw e;
+            }
+          }
+        }
+
+        if (!verified) {
+          throw lastErr || new Error('Không thể kết nối tới mô hình Gemini.');
+        }
 
         selectEl.innerHTML = `<option value="AUTO">Tự động (${chosenModel})</option>` +
           availableModels.map(m => `<option value="${m}">${m}</option>`).join('');
         selectEl.value = selectedPref === 'AUTO' ? 'AUTO' : chosenModel;
 
-        // Bước 3: Gọi thử 1 lệnh generateContent ngắn để đảm bảo quota hoạt động bình thường
-        const testRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(chosenModel)}:generateContent?key=${encodeURIComponent(cleanKey)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: 'Trả lời 1 từ: OK' }] }]
-            })
-          }
-        );
-        const testData = await testRes.json();
-        if (!testRes.ok) {
-          throw new Error(testData.error?.message || `Lỗi gọi thử model ${chosenModel} (HTTP ${testRes.status})`);
-        }
-
-        // Lưu thành công
         geminiApiKey = cleanKey;
         geminiModel = selectEl.value;
         localStorage.setItem('thpt_tin_gemini_key', geminiApiKey);
         localStorage.setItem('thpt_tin_gemini_model', geminiModel);
         updateGeminiStatus(chosenModel);
 
+        const keyTypeLabel = isVertexExpressKey(cleanKey)
+          ? 'Vertex AI Express Mode (aiplatform.googleapis.com)'
+          : 'Google AI Studio (generativelanguage.googleapis.com)';
+
         diagBox.className = 'rounded-xl p-3.5 text-xs border bg-emerald-50 border-emerald-300 text-emerald-900 space-y-1';
         diagBox.innerHTML = `
           <div class="font-bold"><i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i> Xác thực API Key thành công!</div>
+          <div>• Loại khóa: <strong>${keyTypeLabel}</strong></div>
           <div>• Mô hình đang sử dụng: <strong>${chosenModel}</strong></div>
-          <div>• Tổng số mô hình khả dụng trên khóa này: <strong>${availableModels.length}</strong> (${availableModels.slice(0, 4).join(', ')}...)</div>
         `;
         diagBox.classList.remove('hidden');
 
@@ -744,9 +789,9 @@ function doGet(e) {
           <div class="font-mono bg-white/80 p-2 rounded border border-rose-200 break-words">${escapeHtml(err.message)}</div>
           <div class="text-slate-700">
             <strong>Gợi ý xử lý:</strong><br/>
-            1. Nếu báo <em>"API key not valid"</em>: Hãy tạo khóa mới tại <a href="https://aistudio.google.com/apikey" target="_blank" class="underline text-blue-700 font-bold">Google AI Studio</a>.<br/>
-            2. Nếu báo <em>"API_KEY_HTTP_REFERRER_BLOCKED"</em>: Vào Google Cloud Console &rarr; Credentials &rarr; bỏ giới hạn Website restrictions hoặc thêm tên miền GitHub Pages của thầy/cô.<br/>
-            3. Nếu báo <em>"Failed to fetch"</em>: Kiểm tra kết nối mạng hoặc tắt tiện ích chặn quảng cáo/VPN.
+            1. Với khóa Vertex AI Express (<code class="bg-rose-100 px-1 rounded">AQ....</code>): Đảm bảo dự án Google Cloud đã bật <strong>Vertex AI API</strong> và khóa chưa hết hạn.<br/>
+            2. Với khóa Google AI Studio (<code class="bg-rose-100 px-1 rounded">AIza...</code>): Tạo khóa mới tại <a href="https://aistudio.google.com/apikey" target="_blank" class="underline text-blue-700 font-bold">Google AI Studio</a>.<br/>
+            3. Kiểm tra mục <em>Application restrictions</em> của khóa trên Google Cloud Console (nếu giới hạn HTTP referrers thì phải thêm tên miền GitHub Pages).
           </div>
         `;
         diagBox.classList.remove('hidden');
@@ -836,12 +881,12 @@ CHỈ TRẢ VỀ JSON THUẦN TÚY THEO ĐÚNG CẤU TRÚC SAU (không kèm mark
   ]
 }`;
 
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+        const endpoint = buildGeminiGenerateUrl(cleanKey, activeModel);
         const response = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            contents: [{ parts: [{ text: systemPrompt }] }],
+            contents: [{ role: 'user', parts: [{ text: systemPrompt }] }],
             generationConfig: {
               temperature: 0.85,
               responseMimeType: "application/json"
