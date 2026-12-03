@@ -419,11 +419,13 @@
             <div>
               <label class="block text-xs font-bold uppercase text-slate-500 mb-1">Mô hình AI (Tự động cập nhật)</label>
               <select id="gemini-model-select" class="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm font-semibold bg-white focus:ring-2 focus:ring-indigo-500 outline-none">
-                <option value="AUTO">Tự động chọn model tốt nhất</option>
+                <option value="AUTO">Tự động tìm & chọn model hoạt động</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+                <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
                 <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
                 <option value="gemini-2.0-flash">gemini-2.0-flash</option>
-                <option value="gemini-1.5-flash">gemini-1.5-flash</option>
               </select>
             </div>
           </div>
@@ -666,44 +668,96 @@ function doGet(e) {
       return data;
     }
 
+    const MODERN_MODEL_CANDIDATES = [
+      'gemini-3.5-flash-lite',
+      'gemini-3.5-flash',
+      'gemini-3.5-pro',
+      'gemini-3-flash-preview',
+      'gemini-3-pro-preview',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-pro',
+      'gemini-2.0-flash',
+      'gemini-2.0-flash-001',
+      'gemini-1.5-flash'
+    ];
+
     async function discoverAvailableModels(cleanKey) {
       if (isVertexExpressKey(cleanKey)) {
-        // Vertex AI Express Mode dùng trực tiếp danh sách publishers/google/models
-        return ['gemini-2.5-flash', 'gemini-2.0-flash-001', 'gemini-2.0-flash', 'gemini-2.5-pro'];
+        return [...MODERN_MODEL_CANDIDATES];
       }
-      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`;
-      const res = await fetch(url, { method: 'GET' });
-      const data = await res.json();
-      if (!res.ok) {
-        const msg = data.error?.message || `HTTP ${res.status}`;
-        throw new Error(msg);
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`;
+        const res = await fetch(url, { method: 'GET' });
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = data.error?.message || `HTTP ${res.status}`;
+          throw new Error(msg);
+        }
+        const apiModels = (data.models || [])
+          .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+          .map(m => m.name.replace(/^models\//, ''))
+          .filter(name => !/embedding|imagen|veo|lyria|aqa|tts|audio|robotics|computer-use/i.test(name));
+
+        // Hợp nhất danh sách từ API với danh sách ưu tiên model thế hệ mới (3.5 / 3 / 2.5)
+        const merged = [];
+        for (const m of MODERN_MODEL_CANDIDATES) {
+          if (apiModels.includes(m) && !merged.includes(m)) merged.push(m);
+        }
+        for (const m of apiModels) {
+          if (!merged.includes(m)) merged.push(m);
+        }
+        for (const m of MODERN_MODEL_CANDIDATES) {
+          if (!merged.includes(m)) merged.push(m);
+        }
+        return merged;
+      } catch (err) {
+        if (/API key not valid|API_KEY_INVALID|PERMISSION_DENIED/i.test(err.message)) {
+          throw err;
+        }
+        return [...MODERN_MODEL_CANDIDATES];
       }
-      const models = (data.models || [])
-        .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-        .map(m => m.name.replace(/^models\//, ''));
-      return models;
     }
 
     function pickBestModel(availableModels, preferred) {
       if (preferred && preferred !== 'AUTO' && availableModels.includes(preferred)) {
         return preferred;
       }
-      const priorityOrder = [
-        'gemini-2.5-flash',
-        'gemini-2.5-flash-latest',
-        'gemini-2.0-flash',
-        'gemini-2.0-flash-001',
-        'gemini-2.5-pro',
-        'gemini-1.5-flash',
-        'gemini-1.5-flash-latest',
-        'gemini-1.5-pro'
-      ];
-      for (const candidate of priorityOrder) {
+      for (const candidate of MODERN_MODEL_CANDIDATES) {
         if (availableModels.includes(candidate)) return candidate;
       }
-      const anyFlash = availableModels.find(m => m.includes('flash') && !m.includes('lite') && !m.includes('8b'));
-      if (anyFlash) return anyFlash;
-      return availableModels[0] || 'gemini-2.5-flash';
+      return availableModels[0] || 'gemini-3.5-flash-lite';
+    }
+
+    async function findFirstWorkingModel(cleanKey, preferredModel, onProgress) {
+      const availableModels = await discoverAvailableModels(cleanKey);
+      const candidates = [];
+      if (preferredModel && preferredModel !== 'AUTO') {
+        candidates.push(preferredModel);
+      }
+      for (const m of availableModels) {
+        if (!candidates.includes(m)) candidates.push(m);
+      }
+
+      let lastErr = null;
+      for (const candidate of candidates) {
+        if (onProgress) onProgress(candidate);
+        try {
+          await callGeminiGenerateContent(cleanKey, candidate, {
+            contents: [{ role: 'user', parts: [{ text: 'OK' }] }]
+          });
+          return { workingModel: candidate, allModels: availableModels };
+        } catch (e) {
+          lastErr = e;
+          // Nếu lỗi do chính khóa API sai hoặc bị chặn domain thì dừng ngay
+          if (/API key not valid|API_KEY_INVALID|API_KEY_HTTP_REFERRER_BLOCKED/i.test(e.message)) {
+            throw e;
+          }
+          // Còn nếu lỗi model ngừng hỗ trợ ("no longer available to new users", "not found", "not supported"...) thì tự động thử model kế tiếp!
+          console.warn(`Model ${candidate} không khả dụng (${e.message}), đang thử model tiếp theo...`);
+        }
+      }
+      throw lastErr || new Error('Không tìm thấy mô hình Gemini nào hoạt động với khóa API này.');
     }
 
     async function verifyAndSaveGeminiKey() {
@@ -724,48 +778,21 @@ function doGet(e) {
       diagBox.classList.add('hidden');
 
       try {
-        const availableModels = await discoverAvailableModels(cleanKey);
-        if (availableModels.length === 0) {
-          throw new Error('API Key hợp lệ nhưng không tìm thấy model hỗ trợ generateContent.');
-        }
+        const { workingModel: chosenModel, allModels: availableModels } = await findFirstWorkingModel(
+          cleanKey,
+          selectedPref,
+          (testingModel) => {
+            btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Đang thử ${testingModel}...`;
+          }
+        );
 
         const selectEl = document.getElementById('gemini-model-select');
-        let chosenModel = pickBestModel(availableModels, selectedPref);
-
-        // Thử gọi thực tế; nếu Vertex Express key cần fallback sang model khác thì tự động thử tiếp
-        let verified = false;
-        let lastErr = null;
-        const candidatesToTry = selectedPref !== 'AUTO'
-          ? [selectedPref, ...availableModels.filter(m => m !== selectedPref)]
-          : availableModels;
-
-        for (const candidate of candidatesToTry) {
-          try {
-            await callGeminiGenerateContent(cleanKey, candidate, {
-              contents: [{ role: 'user', parts: [{ text: 'Trả lời 1 từ: OK' }] }]
-            });
-            chosenModel = candidate;
-            verified = true;
-            break;
-          } catch (e) {
-            lastErr = e;
-            // Nếu lỗi rõ ràng là API key không hợp lệ hoặc bị chặn quyền thì dừng ngay
-            if (/API key not valid|API_KEY_INVALID|PERMISSION_DENIED|blocked/i.test(e.message)) {
-              throw e;
-            }
-          }
-        }
-
-        if (!verified) {
-          throw lastErr || new Error('Không thể kết nối tới mô hình Gemini.');
-        }
-
         selectEl.innerHTML = `<option value="AUTO">Tự động (${chosenModel})</option>` +
           availableModels.map(m => `<option value="${m}">${m}</option>`).join('');
-        selectEl.value = selectedPref === 'AUTO' ? 'AUTO' : chosenModel;
+        selectEl.value = 'AUTO';
 
         geminiApiKey = cleanKey;
-        geminiModel = selectEl.value;
+        geminiModel = 'AUTO';
         localStorage.setItem('thpt_tin_gemini_key', geminiApiKey);
         localStorage.setItem('thpt_tin_gemini_model', geminiModel);
         updateGeminiStatus(chosenModel);
@@ -826,13 +853,16 @@ function doGet(e) {
       loadingBanner.classList.remove('hidden');
 
       try {
-        loadingText.textContent = 'Đang kiểm tra mô hình Gemini khả dụng...';
-        let activeModel = geminiModel;
-        if (!activeModel || activeModel === 'AUTO') {
-          const models = await discoverAvailableModels(cleanKey);
-          activeModel = pickBestModel(models, 'AUTO');
-        }
+        const { workingModel: activeModel } = await findFirstWorkingModel(
+          cleanKey,
+          geminiModel,
+          (testingModel) => {
+            loadingText.textContent = `Đang tìm mô hình Gemini phù hợp (đang thử ${testingModel})...`;
+          }
+        );
 
+        // Ghi nhớ model hoạt động để hiển thị trạng thái chuẩn
+        updateGeminiStatus(activeModel);
         loadingText.textContent = `Mô hình ${activeModel} đang biên soạn 24 câu Phần I và 4 câu Đúng/Sai Phần II chuẩn cấu trúc 2025 (khoảng 15 - 25 giây)...`;
 
         const systemPrompt = `Bạn là chuyên gia khảo thí môn Tin học THPT Việt Nam, am hiểu sâu sắc Chương trình GDPT 2018 (bộ sách Kết nối tri thức với cuộc sống) và Quyết định 764/QĐ-BGDĐT về cấu trúc định dạng đề thi Tốt nghiệp THPT từ năm 2025.
